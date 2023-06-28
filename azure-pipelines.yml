@@ -1,0 +1,363 @@
+# This isnt really finished, but is nice to have around
+# Its a WIP
+
+variables:
+  terraformVersion: 1.5.1
+  terraformLambdaWorkingDirectory: 'infrastructure/terraform/lambda'
+  terraformApiGatewayWorkingDirectory: 'infrastructure/terraform/apigateway'
+  terraformProvider: 'aws'
+  region: 'us-east-1'
+  branch: ${{ variables['Build.SourceBranchName'] }}
+  isPR: ${{ eq(variables['Build.Reason'], 'PullRequest') }}
+  pythonVersion: 3.9
+  poetryVersion: 1.5.1
+  TFWorkingDirectory: 'infrastructure/terraform'
+  TF_IN_AUTOMATION: 1
+  TF_INPUT: 0
+  sonarCodeSources: lambdas/
+  sonarExclusions: lambdas/**/tests/**/*
+  sonarTestInclusions: lambdas/**/tests/**/*
+
+# set environment and service connection based on branch
+  ${{ if eq(variables.branch, 'prod') }}:
+    environment: prod
+    awsServiceConnection: 'InfrastructureUserAWSProd'
+  ${{ elseif eq(variables.branch, 'pre-prod') }}:
+    environment: pp
+    awsServiceConnection: 'InfrastructureUserAWSPreProd'
+  ${{ elseif eq(variables.branch, 'non-prod') }}:
+    environment: np
+    awsServiceConnection: 'InfrastructureUserAWSNonProd'
+  ${{ elseif eq(variables.branch, 'develop') }}:
+    environment: dev
+    awsServiceConnection: 'InfrastructureUserAWS'
+  ${{ else }}:
+    environment: $(branch)
+    awsServiceConnection: 'InfrastructureUserAWS'
+
+stages:
+# Quality Checks - Linting, Formatting, Type Checking, Terraform Format, Terraform Validate
+  - stage: quality_checks
+    displayName: "Quality Checks"
+    jobs:
+      - job: app_quality_checks
+        displayName: "App Quality Checks"
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '${{ variables.pythonVersion }}'
+            displayName: 'Use Python ${{ variables.pythonVersion }}'
+
+          - script: |
+              curl -sSL https://install.python-poetry.org | python3 - --version ${{ variables.poetryVersion }}
+              poetry config http-basic.azure dummy_user $(System.AccessToken)
+              poetry install
+            displayName: 'Install dependencies'
+
+          ###################################################################################
+          # Depends on a TOML file here with the correct config to run the commands below
+          ###################################################################################
+
+          - script: |
+              poetry run poe validate
+            displayName: 'Format, Lint, Type-Check'
+
+      - job: sonarqube_analysis_and_quality_gate
+        displayName: SonarQube
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '${{ variables.pythonVersion }}'
+            displayName: 'Use Python ${{ variables.pythonVersion }}'
+
+          - script: |
+              curl -sSL https://install.python-poetry.org | python3 - --version ${{ variables.poetryVersion }}
+              poetry config http-basic.azure dummy_user $(System.AccessToken)
+              poetry install
+            displayName: 'Install dependencies'
+
+          ###################################################################################
+          # Depends on a TOML file here with the correct config to run the commands below
+          ###################################################################################
+
+          - script: |
+              poetry run poe test
+            displayName: 'Unit Tests'
+
+          - task: SonarQubePrepare@5
+            displayName: "Prepare Analysis for SonarQube"
+            inputs:
+              SonarQube: 'SonarQube_WORKSPACE_NAME_HERE'
+              scannerMode: 'CLI'
+              configMode: 'manual'
+              cliProjectKey:  $(build.Repository.Name)
+              cliProjectName: $(build.Repository.Name)
+              cliSources: '${{ variables.sonarCodeSources }}'
+              extraProperties: |
+                sonar.tests=${{ variables.sonarCodeSources }}
+                sonar.test.inclusions=${{ variables.sonarTestInclusions }}
+                sonar.exclusions=${{ variables.sonarExclusions }}
+                # sonar.python.coverage.reportPaths=$(System.DefaultWorkingDirectory)/.coverage
+                sonar.python.version=${{ variables.pythonVersion }}
+
+          - task: SonarQubeAnalyze@5
+            displayName: "Run Code Analysis"
+
+          - task: SonarQubePublish@5
+            displayName: "Publish Quality Gate Result"
+            inputs:
+              pollingTimeoutSec: '300'
+
+      - job: infra_checks
+        ##########################################
+        # TODO: Remember to do this in each dir
+        ##########################################
+        displayName: "Infra Quality Checks"
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - task: TerraformInstaller@0
+            displayName: "Install terraform"
+            inputs:
+              terraformVersion: ${{ variables.terraformVersion }}
+
+          - task: InstallSSHKey@0
+            displayName: Install SSH Key for Common TF Modules
+            inputs:
+              knownHostsEntry: $(knownHostsEntry)
+              sshPublicKey: $(sshPublicKey)
+              sshPassphrase: ''
+              sshKeySecureFile: 'id_rsa'
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Format Check"
+            inputs:
+              provider: 'aws'
+              command: 'custom'
+              customCommand: 'fmt'
+              outputTo: 'console'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}'
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: 'aws'
+              providerServiceAws: ${{ variables.awsServiceConnection }}
+              command: 'init'
+              commandOptions: |
+                --backend-config="backend/${{ variables.environment }}.tfbackend"
+                --backend-config="region=${{ variables.region }}"
+              workingDirectory: '$(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}'
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Validate"
+            inputs:
+              provider: 'aws'
+              providerServiceAws: ${{ variables.awsServiceConnection }}
+              command: 'validate'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}'
+
+
+# App Build and Push to s3, Terraform Plan, Cache TF Plan
+# TODO: Remember to do this once per dir
+  - stage: build
+    displayName: "Build"
+    dependsOn:
+      - app_quality_checks
+      - sonarqube_analysis_and_quality_gate
+      - infra_checks
+    jobs:
+      - job: app_build_and_upload
+        displayName: "App Build and Upload"
+        # variables:
+        #   pythonVersion: 3.9
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - script: |
+              echo AWS Environment
+              echo ${{ variables.environment }}
+              echo ${{ variables.awsServiceConnection }}
+            displayName: 'AWS Environment to push artifact'
+
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: '${{ variables.pythonVersion }}'
+            displayName: 'Use Python ${{ variables.pythonVersion }}'
+
+          - script: |
+              curl -sSL https://install.python-poetry.org | python3 - --version ${{ variables.poetryVersion }}
+              poetry config http-basic.azure dummy_user $(System.AccessToken)
+              poetry install
+            displayName: 'Install dependencies'
+
+      - job: terraform_plan
+        displayName: "Terraform Plan"
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - task: Cache@2
+            displayName: 'Register TF cache'
+            inputs:
+              key: terraform | $(Agent.OS) | "$(Build.BuildNumber)" | $(Build.SourceVersion) | "$(variables.environment)"
+              path: $(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}
+
+          - task: TerraformInstaller@0
+            displayName: "Install terraform"
+            inputs:
+              terraformVersion: ${{ variables.terraformVersion }}
+
+          - task: InstallSSHKey@0
+            displayName: Install SSH Key for Common TF Modules
+            inputs:
+              knownHostsEntry: $(knownHostsEntry)
+              sshPublicKey: $(sshPublicKey)
+              sshPassphrase: ''
+              sshKeySecureFile: 'id_rsa'
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Init"
+            inputs:
+              provider: 'aws'
+              providerServiceAws: ${{ variables.awsServiceConnection }}
+              command: 'init'
+              commandOptions: |
+                --backend-config="backend/${{ variables.environment }}.tfbackend"
+                --backend-config="region=${{ variables.region }}"
+              workingDirectory: '$(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}'
+
+          - task: TerraformTaskV4@4
+            displayName: "Terraform Plan"
+            #condition: succeeded()
+            inputs:
+              provider: 'aws'
+              providerServiceAws: ${{ variables.awsServiceConnection }}
+              command: 'plan'
+              commandOptions: |
+                '-var-file=./tfvars/${{ variables.environment }}.tfvars'
+                '-out=${{ variables.region }}-$(build.buildNumber)  }}.tfplan'
+              workingDirectory: '$(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}'
+
+# Deploy.  If branch != 'main', use env; elseif branch = 'main', start rolling up thru envs
+# TODO: WORK ON THE CONDITIONS HERE
+# If branch != 'main', Terraform destroy
+# condition: ${{ eq(variables.isPR, false) }}
+
+  - stage: deploy
+    displayName: "Deploy"
+    dependsOn:
+      - app_quality_checks
+      - sonarqube_analysis_and_quality_gate
+      - infra_checks
+      - build
+    jobs:
+      - job: terraform_apply
+        displayName: "Terraform Apply"
+        condition: and(succeeded(), in(variables['Build.SourceBranch'],
+                    'refs/heads/main')
+                  )
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - task: ManualValidation@0
+            displayName: 'Production Manual Approval'
+            condition: ${{  eq(variables.environment, 'prod') }}
+            timeoutInMinutes: 60
+            inputs:
+              notifyUsers: |
+                email1@something.com
+                email2@something.com
+              instructions: 'Verify OK to Proceed Deployment to Production'
+              onTimeout: 'reject'
+
+          - task: Cache@2
+            displayName: 'Get Cache for TF Artifact'
+            condition: succeeded()
+            inputs:
+              key: terraform | $(Agent.OS) | "$(Build.BuildNumber)" | $(Build.SourceVersion) | "$(variables.environment)"
+              path: $(System.DefaultWorkingDirectory)/${{ variables.TFWorkingDirectory }}
+
+          - task: TerraformInstaller@0
+            displayName: "Install terraform"
+            inputs:
+              terraformVersion: ${{ variables.terraformVersion }}
+
+          - task: TerraformTaskV4@4
+            displayName: 'Terraform Apply'
+            inputs:
+              provider: 'aws'
+              providerServiceAws: ${{ variables.awsServiceConnection }}
+              command: 'apply'
+              commandOptions: '${{ variables.region }}-$(build.buildNumber).tfplan'
+
+      - job: integration_tests
+        displayName: "Run Integration Tests"
+        dependsOn:
+          - terraform_apply
+        # TODO: We should be running these everywhere
+        condition: and(succeeded(), in(variables['Build.SourceBranch'],
+                      'refs/heads/develop',
+                      'refs/heads/non-prod'
+                    )
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - script: |
+              curl -sSL https://install.python-poetry.org | python3 - --version ${{ variables.poetryVersion }}
+              poetry install
+            displayName: 'Install dependencies'
+
+          ###################################################################################
+          # Depends on a TOML file here with the correct config to run the commands below
+          ###################################################################################
+
+          - task: AWSShellScript@1
+            displayName: Run Integration Tests to Remote Resources
+            inputs:
+              awsCredentials: $(awsServiceConnection)
+              regionName: $(region)
+              scriptType: 'inline'
+              inlineScript: |
+                poetry run poe test-integration --env=$(environment) -s
+
+
+# E2E Testing
+# TODO: WILL BE IMPLEMENTED LATER WHEN PRODUCT MATURES AND QE HAS PRIORITIZED THIS TASK
+  # - stage: e2e
+  #   displayName: "E2E Test"
+  #   dependsOn:
+  #     - app_quality_checks
+  #     - sonarqube_analysis_and_quality_gate
+  #     - infra_checks
+  #     - build
+  #     - deploy
+  #   jobs:
+  #     - job: e2e_test
+  #       displayName: "E2E Test"
+  #       condition: and(succeeded(), in(variables['Build.SourceBranch'],
+  #                   'refs/heads/main')
+  #                 )
+
+  #       pool:
+  #         vmImage: ubuntu-latest
+
+  #       steps:
+  #         - task: WHATEVERGOESHERE
