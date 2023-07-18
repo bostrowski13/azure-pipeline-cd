@@ -1,0 +1,33 @@
+parameters:
+  - name: poetryVersion
+    type: string
+  - name: pythonVersion
+    type: string
+
+steps:
+  - task: UsePythonVersion@0
+    inputs:
+      versionSpec: '${{ parameters.pythonVersion }}'
+    displayName: 'Use Python ${{ parameters.pythonVersion }}'
+
+  - script: |
+      curl -sSL https://install.python-poetry.org | python3 - --version ${{ parameters.poetryVersion }}
+      poetry config http-basic.azure dummy_user $(System.AccessToken)
+      poetry install
+      poetry --version
+    displayName: 'Install dependencies'
+
+  - task: DownloadPackage@1
+    inputs:
+      packageType: 'upack'
+      feed: '8587b302-e95d-4db2-9021-fb8c27bb8c95/8dee8ece-6eb3-4088-835f-c3386003d9dc'
+      view: '9da9f381-43a8-45e9-876c-ca63996606f3'
+      definition: 'c523f7b3-d468-4b1e-8fb5-0fb3ec8b52cc'
+      version: '*'
+      downloadPath: 'deploy_scripts'
+    displayName: 'Download Deployment Scripts'
+
+  - task: CmdLine@2
+    inputs:
+      script: 'chmod 775 deploy_scripts/*'
+    displayName: 'Change Deployment Scripts permissions'
