@@ -1,0 +1,79 @@
+parameters:
+  - name: awsServiceConnection
+    type: string
+  - name: environment
+    type: string
+  - name: knownHostsEntry
+    type: string
+  - name: region
+    type: string
+  - name: sshPublicKey
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: terraformWorkingDirectory
+    type: string
+
+stages:
+  - stage: destroy
+    displayName: "Destroy"
+    dependsOn:
+      - quality_checks
+      - build
+      - deploy_${{ parameters.environment }}
+    jobs:
+      - job: terraform_destroy
+        displayName: "Terraform Destroy"
+        variables:
+        - group: ssh-common-iac-repo
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - template: ../steps/terraform_setup.yml
+            parameters:
+              awsServiceConnection: ${{ parameters.awsServiceConnection }}
+              environment: ${{ parameters.environment }}
+              knownHostsEntry: $(knownHostsEntry)
+              region: ${{ parameters.region }}
+              sshPublicKey: $(sshPublicKey)
+              terraformVersion: ${{ parameters.terraformVersion }}
+              terraformWorkingDirectory: ${{ parameters.terraformWorkingDirectory }}
+
+          - task: AWSShellScript@1
+            displayName: 'Terraform Destroy'
+            condition: succeeded()
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform destroy --auto-approve
+
+          # Select the default workspace here so we can delete the ephemeral one
+          # because you can't delete a workspace that you have selected
+          - task: AWSShellScript@1
+            displayName: 'Terraform Select Workspace'
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: ${{ parameters.terraformWorkingDirectory }}
+              inlineScript: |
+                terraform workspace select default
+
+          # Then we delete the ephemeral workspace
+          - task: AWSShellScript@1
+            displayName: 'Terraform Select Workspace'
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: ${{ parameters.terraformWorkingDirectory }}
+              inlineScript: |
+                terraform workspace delete ${{ parameters.environment }}
