@@ -1,0 +1,243 @@
+parameters:
+  - name: pipelineConfig
+    type: object
+    default:
+      - environment: dev
+        awsServiceConnection: 'InfrastructureUserAWS'
+      - environment: np
+        awsServiceConnection: 'InfrastructureUserAWSNonProd'
+        dependsOn: dev
+      - environment: pp
+        awsServiceConnection: 'InfrastructureUserAWSPreProd'
+        dependsOn: np
+      - environment: prod
+        awsServiceConnection: 'InfrastructureUserAWSProd'
+        dependsOn: pp
+
+variables:
+  - name: terraformVersion
+    value: 1.5.2
+  - name: terraformWorkingDirectory
+    value: 'infrastructure/terraform'
+  - name: region
+    value: 'us-east-1'
+  - name: branch
+    value: ${{ variables['Build.SourceBranchName'] }}
+  - name: isPR
+    value : ${{ eq(variables['Build.Reason'], 'PullRequest') }}
+  - name: usePrivateRepo
+    value: true
+  - name: pythonVersion
+    value: 3.9
+  - name: poetryVersion
+    value: 1.5.1
+  - name: TF_IN_AUTOMATION
+    value: 1
+  - name: TF_INPUT
+    value: 0
+  - name: sonarCodeSources
+    value: lambdas/
+  - name: sonarExclusions
+    value: lambdas/**/tests/**/*
+  - name: sonarTestInclusions
+    value: lambdas/**/tests/**/*
+
+stages:
+  # Quality Checks - Linting, Formatting, Type Checking, Terraform Format, Terraform Validate
+  - stage: quality_checks
+    displayName: "Quality Checks"
+    jobs:
+      - job: app_quality_checks
+        displayName: "App Quality Checks"
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - template: ../steps/poetry_setup.yml
+            parameters:
+              poetryVersion: $(poetryVersion)
+              pythonVersion: $(pythonVersion)
+
+          - script: |
+              poetry run poe validate
+            displayName: 'Format, Lint, Type-Check'
+
+      - job: sonarqube_analysis_and_quality_gate
+        displayName: SonarQube and Unit Tests
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - template: ../steps/poetry_setup.yml
+            parameters:
+              poetryVersion: $(poetryVersion)
+              pythonVersion: $(pythonVersion)
+
+          - script: |
+              poetry run poe test
+            displayName: 'Unit Tests'
+
+          - task: SonarQubePrepare@5
+            displayName: "Prepare Analysis for SonarQube"
+            inputs:
+              SonarQube: '__SONARQUBE_NAMESPACE__'
+              scannerMode: 'CLI'
+              configMode: 'manual'
+              cliProjectKey:  $(build.Repository.Name)
+              cliProjectName: $(build.Repository.Name)
+              cliSources: '${{ variables.sonarCodeSources }}'
+              extraProperties: |
+                sonar.tests=${{ variables.sonarCodeSources }}
+                sonar.test.inclusions=${{ variables.sonarTestInclusions }}
+                sonar.exclusions=${{ variables.sonarExclusions }}
+                # sonar.python.coverage.reportPaths=$(System.DefaultWorkingDirectory)/.coverage
+                sonar.python.version=${{ variables.pythonVersion }}
+
+          - task: SonarQubeAnalyze@5
+            displayName: "Run Code Analysis"
+
+          - task: SonarQubePublish@5
+            displayName: "Publish Quality Gate Result"
+            inputs:
+              pollingTimeoutSec: '300'
+
+      - job: infra_checks
+        displayName: "Infra Quality Checks"
+        variables:
+        - group: ssh-common-iac-repo
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          # For this setup, we only need to use defaults because we're only performing checks.
+          # They are hard-coded in the parameters below
+          - template: ../steps/terraform_setup.yml
+            parameters:
+              awsServiceConnection: 'InfrastructureUserAWS'
+              environment: 'dev'
+              knownHostsEntry: $(knownHostsEntry)
+              region: $(region)
+              sshPublicKey: $(sshPublicKey)
+              terraformVersion: $(terraformVersion)
+              terraformWorkingDirectory: $(terraformWorkingDirectory)
+
+          - task: AWSShellScript@1
+            displayName: 'Terraform Format Check'
+            inputs:
+              awsCredentials: 'InfrastructureUserAWS'
+              regionName: ${{ variables.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform fmt -check
+
+          - task: AWSShellScript@1
+            displayName: 'Terraform Validate'
+            inputs:
+              awsCredentials: 'InfrastructureUserAWS'
+              regionName: ${{ variables.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform validate
+
+# App Build and Package to ADO
+  - stage: build
+    displayName: "Build"
+    dependsOn:
+      - quality_checks
+    jobs:
+      - job: app_build_and_package
+        displayName: "App Build and Package"
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - script: |
+              echo AWS Environment
+              echo ${{ variables.environment }}
+              echo ${{ variables.awsServiceConnection }}
+            displayName: 'AWS Environment to push artifact'
+
+          - template: ../steps/poetry_setup.yml
+            parameters:
+              poetryVersion: $(poetryVersion)
+              pythonVersion: $(pythonVersion)
+
+          - task: PipAuthenticate@1
+            inputs:
+              artifactFeeds: '__ADO_PROJECT__/__NAMESPACE__'
+            displayName: 'Authenticate with Azure Artifacts'
+
+          - script: |
+              set -eux
+
+              echo "Generating requirements.txt from poetry dependencies"
+              poetry export -f requirements.txt --without-hashes -o requirements.txt
+              echo "Done generating requirements.txt"
+
+              echo "Installing requirements.txt packages"
+              rm -rf dist/python
+              mkdir -p dist
+              poetry run pip install -r requirements.txt -t dist/python
+              echo "Done installing requirements.txt packages"
+
+              echo "Zipping requirements layer"
+              pushd dist || exit
+              zip -qr $(System.DefaultWorkingDirectory)/$(build.Repository.Name)_requirements.zip ./python
+              echo "Done zipping requirements layer"
+
+            displayName: 'Package Requirements Layer'
+
+          - publish: $(System.DefaultWorkingDirectory)/$(build.Repository.Name)_requirements.zip
+            artifact: requirements
+
+  - ${{ if eq(variables.isPR, true) }}:
+    # call deploy stage with branch specific config
+    # The awsServiceConnection is hard-coded here because all branch deployments should go to dev
+    - template: ../stages/terraform_deploy.yml
+      parameters:
+        awsServiceConnection: 'InfrastructureUserAWS'
+        environment: $(branch)
+        knownHostsEntry: $(knownHostsEntry)
+        region: $(region)
+        sshPublicKey: $(sshPublicKey)
+        terraformVersion: $(terraformVersion)
+        terraformWorkingDirectory: $(terraformWorkingDirectory)
+        poetryVersion: $(poetryVersion)
+        pythonVersion: $(pythonVersion)
+
+  - ${{ else }}:
+    # call deploy stage with parameters.pipelineConfig for all stable envs
+    - ${{ each config in parameters.pipelineConfig }}:
+      - template: ../stages/terraform_deploy.yml
+        parameters:
+          awsServiceConnection:  ${{ config.awsServiceConnection }}
+          environment: ${{ config.environment }}
+          dependsOn: ${{ config.dependsOn }}
+          knownHostsEntry: $(knownHostsEntry)
+          region: $(region)
+          sshPublicKey: $(sshPublicKey)
+          terraformVersion: $(terraformVersion)
+          terraformWorkingDirectory: $(terraformWorkingDirectory)
+          poetryVersion: $(poetryVersion)
+          pythonVersion: $(pythonVersion)
+
+  # Destroy is run for non-mainline branches.
+  # It destroys the ephemeral environment that was created for the PR
+  - ${{ if eq(variables.isPR, true) }}:
+    - template: ../stages/terraform_destroy.yml
+      parameters:
+        awsServiceConnection: 'InfrastructureUserAWS'
+        environment: $(branch)
+        knownHostsEntry: $(knownHostsEntry)
+        region: $(region)
+        sshPublicKey: $(sshPublicKey)
+        terraformVersion: $(terraformVersion)
+        terraformWorkingDirectory: $(terraformWorkingDirectory)
