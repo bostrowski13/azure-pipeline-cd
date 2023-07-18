@@ -1,0 +1,57 @@
+parameters:
+  - name: awsServiceConnection
+    type: string
+  - name: environment
+    type: string
+  - name: knownHostsEntry
+    type: string
+  - name: region
+    type: string
+  - name: sshPublicKey
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: terraformWorkingDirectory
+    type: string
+
+steps:
+  - task: TerraformInstaller@0
+    displayName: "Install terraform"
+    inputs:
+      terraformVersion: ${{ parameters.terraformVersion }}
+
+  - task: InstallSSHKey@0
+    displayName: Install SSH Key for Common TF Modules
+    inputs:
+      knownHostsEntry: ${{ parameters.knownHostsEntry }}
+      sshPublicKey: ${{ parameters.sshPublicKey }}
+      sshPassphrase: ''
+      sshKeySecureFile: 'id_rsa'
+
+  - task: AWSShellScript@1
+    displayName: 'Terraform Init'
+    inputs:
+      awsCredentials: ${{ parameters.awsServiceConnection }}
+      regionName: ${{ parameters.region }}
+      scriptType: 'inline'
+      disableAutoCwd: true
+      workingDirectory: '$(System.DefaultWorkingDirectory)/${{ parameters.terraformWorkingDirectory }}'
+      inlineScript: |
+        terraform init \
+          --backend-config="bucket=terraform-bucket-${{ parameters.environment }}" \
+          --backend-config="key=$(build.Repository.Name)/terraform.tfstate" \
+          --backend-config="dynamodb_table=terraform-lock-table" \
+          --backend-config="encrypt=true" \
+          --backend-config="region=${{ parameters.region }}" \
+          --backend-config="workspace_key_prefix=${{ parameters.environment }}"
+
+  - task: AWSShellScript@1
+    displayName: 'Terraform Select Workspace'
+    inputs:
+      awsCredentials: ${{ parameters.awsServiceConnection }}
+      regionName: ${{ parameters.region }}
+      scriptType: 'inline'
+      disableAutoCwd: true
+      workingDirectory: ${{ parameters.terraformWorkingDirectory }}
+      inlineScript: |
+        terraform workspace select -or-create ${{ parameters.environment }}
