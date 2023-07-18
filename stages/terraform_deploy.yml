@@ -1,0 +1,148 @@
+parameters:
+  - name: awsServiceConnection
+    type: string
+  - name: environment
+    type: string
+  - name: dependsOn
+    type: string
+  - name: knownHostsEntry
+    type: string
+  - name: region
+    type: string
+  - name: sshPublicKey
+    type: string
+  - name: terraformVersion
+    type: string
+  - name: terraformWorkingDirectory
+    type: string
+  - name: poetryVersion
+    type: string
+  - name: pythonVersion
+    type: string
+
+stages:
+  - stage: 'deploy_${{ parameters.environment }}'
+    displayName: "Deploy ${{ parameters.environment }}"
+    condition: succeeded()
+    dependsOn:
+      - quality_checks
+      - build
+      - ${{ if parameters.dependsOn }}:
+          - deploy_${{ parameters.dependsOn }}
+    jobs:
+      - job: manual_approval
+        condition: eq( '${{ parameters.environment }}', 'prod')
+        displayName: 'Manual Approval'
+        pool: server
+        timeoutInMinutes: 60
+        steps:
+          - task: ManualValidation@0
+            displayName: 'Production Manual Approval'
+            inputs:
+              notifyUsers: |
+                email1@somehting.com,
+                email2@something.com
+              instructions: 'Verify OK to Proceed Deployment to Production'
+              onTimeout: 'reject'
+
+      - job: terraform_deploy
+        displayName: "Terraform Deploy - ${{ parameters.environment }}"
+        condition: in(dependencies.manual_approval.result, 'Succeeded', 'Skipped')
+        dependsOn: manual_approval
+        variables:
+        - group: ssh-common-iac-repo
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - template: ../steps/terraform_setup.yml
+            parameters:
+              awsServiceConnection: ${{ parameters.awsServiceConnection }}
+              environment: ${{ parameters.environment }}
+              knownHostsEntry: $(knownHostsEntry)
+              region: ${{ parameters.region }}
+              sshPublicKey: $(sshPublicKey)
+              terraformVersion: ${{ parameters.terraformVersion }}
+              terraformWorkingDirectory: ${{ parameters.terraformWorkingDirectory }}
+
+          - task: DownloadPipelineArtifact@2
+            displayName: 'Retrieve Requirements Package'
+            inputs:
+              artifact: requirements
+              targetPath:  $(System.DefaultWorkingDirectory)
+              patterns: |
+                **/*.zip
+
+          - task: AWSShellScript@1
+            displayName: 'Terraform Plan'
+            condition: succeeded()
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform plan \
+                  -var-file=./tfvars/${{ parameters.environment }}.tfvars \
+                  -out=$(build.Repository.Name)-${{ parameters.environment }}-$(build.buildNumber).tfplan
+
+          - task: AWSShellScript@1
+            displayName: 'Terraform Apply'
+            condition: succeeded()
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform apply $(build.Repository.Name)-${{ parameters.environment }}-$(build.buildNumber).tfplan
+
+          ###################################################
+          ###################################################
+          ###################################################
+          ###################################################
+          ###################################################
+          # TODO: TEMPORARY destroy for testing purposes
+          ###################################################
+          ###################################################
+          ###################################################
+          ###################################################
+          ###################################################
+          - task: AWSShellScript@1
+            displayName: 'Terraform Destroy'
+            condition: succeeded()
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              disableAutoCwd: true
+              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
+              inlineScript: |
+                terraform destroy --auto-approve
+
+      - job: integration_tests
+        displayName: "Run Integration Tests"
+        dependsOn:
+          - terraform_deploy
+        condition: succeeded()
+
+        pool:
+          vmImage: ubuntu-latest
+
+        steps:
+          - template: ../steps/poetry_setup.yml
+            parameters:
+              poetryVersion: ${{ parameters.poetryVersion }}
+              pythonVersion: ${{ parameters.pythonVersion }}
+
+          - task: AWSShellScript@1
+            displayName: Run Integration Tests to Remote Resources
+            inputs:
+              awsCredentials: ${{ parameters.awsServiceConnection }}
+              regionName: ${{ parameters.region }}
+              scriptType: 'inline'
+              inlineScript: |
+                poetry run poe test-integration --env=${{ parameters.environment }} -s
