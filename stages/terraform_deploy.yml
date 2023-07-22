@@ -100,29 +100,6 @@ stages:
               inlineScript: |
                 terraform apply $(build.Repository.Name)-${{ parameters.environment }}-$(build.buildNumber).tfplan
 
-          ###################################################
-          ###################################################
-          ###################################################
-          ###################################################
-          ###################################################
-          # TODO: TEMPORARY destroy for testing purposes
-          ###################################################
-          ###################################################
-          ###################################################
-          ###################################################
-          ###################################################
-          - task: AWSShellScript@1
-            displayName: 'Terraform Destroy'
-            condition: succeeded()
-            inputs:
-              awsCredentials: ${{ parameters.awsServiceConnection }}
-              regionName: ${{ parameters.region }}
-              scriptType: 'inline'
-              disableAutoCwd: true
-              workingDirectory: '$(System.DefaultWorkingDirectory)/$(terraformWorkingDirectory)'
-              inlineScript: |
-                terraform destroy --auto-approve
-
       - job: integration_tests
         displayName: "Run Integration Tests"
         dependsOn:
