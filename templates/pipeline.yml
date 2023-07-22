@@ -21,10 +21,6 @@ variables:
     value: 'infrastructure/terraform'
   - name: region
     value: 'us-east-1'
-  - name: branch
-    value: ${{ variables['Build.SourceBranchName'] }}
-  - name: isPR
-    value : ${{ eq(variables['Build.Reason'], 'PullRequest') }}
   - name: usePrivateRepo
     value: true
   - name: pythonVersion
@@ -198,13 +194,14 @@ stages:
           - publish: $(System.DefaultWorkingDirectory)/$(build.Repository.Name)_requirements.zip
             artifact: requirements
 
-  - ${{ if eq(variables.isPR, true) }}:
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
     # call deploy stage with branch specific config
     # The awsServiceConnection is hard-coded here because all branch deployments should go to dev
     - template: ../stages/terraform_deploy.yml
       parameters:
         awsServiceConnection: 'InfrastructureUserAWS'
-        environment: $(branch)
+        environment: 'tmp'
+        dependsOn: ${{ config.dependsOn }}
         knownHostsEntry: $(knownHostsEntry)
         region: $(region)
         sshPublicKey: $(sshPublicKey)
@@ -220,7 +217,7 @@ stages:
         parameters:
           awsServiceConnection:  ${{ config.awsServiceConnection }}
           environment: ${{ config.environment }}
-          dependsOn: ${{ config.dependsOn }}
+          dependsOn: ''
           knownHostsEntry: $(knownHostsEntry)
           region: $(region)
           sshPublicKey: $(sshPublicKey)
@@ -231,11 +228,11 @@ stages:
 
   # Destroy is run for non-mainline branches.
   # It destroys the ephemeral environment that was created for the PR
-  - ${{ if eq(variables.isPR, true) }}:
+  - ${{ if eq(variables['Build.SourceBranchName'], 'main') }}:
     - template: ../stages/terraform_destroy.yml
       parameters:
         awsServiceConnection: 'InfrastructureUserAWS'
-        environment: $(branch)
+        environment: 'tmp'
         knownHostsEntry: $(knownHostsEntry)
         region: $(region)
         sshPublicKey: $(sshPublicKey)
